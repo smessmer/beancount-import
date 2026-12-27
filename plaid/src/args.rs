@@ -30,6 +30,13 @@ pub enum Command {
         connection_name: String,
     },
 
+    /// Sign in at the bank again for an existing connection, for example after
+    /// the sign-in expired. This keeps the connection and its transactions.
+    RenewConnection {
+        #[clap(short, long)]
+        connection_name: String,
+    },
+
     /// Download transactions from plaid and put them in the local database
     Sync,
 

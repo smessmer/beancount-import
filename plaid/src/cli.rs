@@ -37,6 +37,9 @@ pub async fn main(args: Args) -> Result<()> {
         Command::RemoveConnection { connection_name } => {
             cli.main_remove_connection(&connection_name).await?
         }
+        Command::RenewConnection { connection_name } => {
+            cli.main_renew_connection(&connection_name).await?
+        }
         Command::Sync => cli.main_sync().await?,
         Command::ListTransactions => cli.main_list_transactions().await?,
         Command::ExportAll => cli.main_export_all_transactions().await?,
@@ -135,6 +138,23 @@ impl Cli {
         Ok(())
     }
 
+    pub async fn main_renew_connection(&self, connection_name: &str) -> Result<()> {
+        let connection = self
+            .db
+            .database()
+            .bank_connections
+            .iter()
+            .find(|c| c.name() == connection_name)
+            .ok_or_else(|| anyhow!("No connection found with name {connection_name}"))?;
+        plaid_api::renew_account(&self.plaid_api, connection.access_token())
+            .await
+            .with_context(|| format!("Failed to renew connection {connection_name}"))?;
+        println!();
+        println!("{}", style_header("Renewed connection:"));
+        print_connection(&BulletPointPrinter::new_stdout(), connection);
+        Ok(())
+    }
+
     pub async fn main_list_connections(&self) -> Result<()> {
         println!("{}", style_header("Connections:"));
         if self.db.database().bank_connections.is_empty() {
@@ -161,7 +181,9 @@ impl Cli {
                 let pb = progress
                     .add(ProgressBar::new_spinner().with_message(connection.name().to_string()));
                 pb.enable_steady_tick(Duration::from_millis(50));
-                let sync_result = Self::sync_connection(&self.plaid_api, connection).await?;
+                let sync_result = Self::sync_connection(&self.plaid_api, connection)
+                    .await
+                    .with_context(|| format!("Failed to sync connection {}", connection.name()))?;
                 pb.finish_and_clear();
 
                 Ok::<(&mut BankConnection, SyncConnectionResult), anyhow::Error>((
@@ -669,4 +691,22 @@ fn style_category(category: &str) -> StyledObject<&str> {
 
 fn style_mask(mask: &str) -> StyledObject<String> {
     style(format!("***{mask}")).italic()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn renew_connection_with_unknown_name() {
+        let cli = Cli::_new(DatabaseFile::new(
+            DatabaseV2::new(DbPlaidAuth::new("client-id".into(), "secret".into())),
+            PathBuf::from("/nonexistent/test.db"),
+            XChaCha20Poly1305Cipher::with_key(&XChaCha20Poly1305Cipher::new_key()),
+        ));
+
+        let error = cli.main_renew_connection("my-bank").await.unwrap_err();
+
+        assert_eq!("No connection found with name my-bank", error.to_string());
+    }
 }
