@@ -64,6 +64,58 @@ impl BankConnection {
             .collect()
     }
 
+    /// Whether transactions of this connection were already exported.
+    pub fn has_exported_transactions(&self) -> bool {
+        self.accounts
+            .values()
+            .filter_map(|account| account.account.as_ref())
+            .any(|account| account.transactions.has_exported())
+    }
+
+    /// Use a new sign-in for this connection. A new sign-in has new IDs for all accounts and transactions.
+    /// So accounts that are shared again get their new ID and lose their transactions, those have to be
+    /// downloaded again. Accounts that aren't shared anymore stay as they are, with their transactions.
+    /// Returns the shared accounts that aren't part of this connection yet.
+    pub fn relink(
+        &mut self,
+        access_token: AccessToken,
+        shared_accounts: Vec<(AccountId, PlaidAccountInfo)>,
+    ) -> Vec<(AccountId, PlaidAccountInfo)> {
+        self.access_token = access_token;
+        let mut old_accounts = std::mem::take(&mut self.accounts);
+        let mut unknown_accounts = vec![];
+        for (id, shared) in shared_accounts {
+            let mut matching_ids = old_accounts
+                .iter()
+                .filter(|(_, old)| is_same_account(&old.plaid_account_info, &shared))
+                .map(|(old_id, _)| old_id.clone());
+            match (matching_ids.next(), matching_ids.next()) {
+                (Some(old_id), None) => {
+                    let old = old_accounts
+                        .remove(&old_id)
+                        .expect("We just found this account");
+                    self.accounts.insert(id, old.without_transactions(shared));
+                }
+                // Either there is no match or it is ambiguous
+                _ => unknown_accounts.push((id, shared)),
+            }
+        }
+        self.accounts.extend(old_accounts);
+        unknown_accounts
+    }
+
+    /// Add a new account. If there already is an account with the same Beancount name, the new one replaces it.
+    pub fn add_or_replace_account(&mut self, account_id: AccountId, account: Account) {
+        if let Some(new) = &account.account {
+            self.accounts.retain(|_, existing| {
+                existing.account.as_ref().map_or(true, |existing| {
+                    existing.beancount_account_info != new.beancount_account_info
+                })
+            });
+        }
+        self.accounts.insert(account_id, account);
+    }
+
     /// Add a new account. Fails if the account already exists, so that its transactions can't get lost.
     pub fn add_account(&mut self, account_id: AccountId, account: Account) -> Result<()> {
         match self.accounts.entry(account_id) {
@@ -76,9 +128,155 @@ impl BankConnection {
     }
 }
 
+/// Whether two sign-ins mean the same account. The account IDs can't tell, they are different for each sign-in.
+fn is_same_account(a: &PlaidAccountInfo, b: &PlaidAccountInfo) -> bool {
+    a.mask.is_some() && a.mask == b.mask && a.type_ == b.type_ && a.subtype == b.subtype
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{
+        AccountType, AddOrVerifyResult, Amount, BeancountAccountInfo, Transaction, TransactionId,
+        TransactionInfo,
+    };
+    use chrono::NaiveDate;
+    use rust_decimal::Decimal;
+
+    fn account_with_mask(name: &str, mask: &str) -> PlaidAccountInfo {
+        PlaidAccountInfo {
+            mask: Some(mask.to_string()),
+            ..account_info(name)
+        }
+    }
+
+    fn beancount_name(name: &str) -> BeancountAccountInfo {
+        BeancountAccountInfo {
+            ty: AccountType::Assets,
+            name_parts: vec![name.to_string()],
+        }
+    }
+
+    /// An account with one transaction
+    fn connected_account(name: &str, mask: &str, already_exported: bool) -> Account {
+        let mut account =
+            Account::new_connected(account_with_mask(name, mask), beancount_name(name));
+        let mut transaction = Transaction::new(TransactionInfo {
+            posted_date: NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+            authorized_date: None,
+            category: None,
+            amount: Amount {
+                amount: Decimal::ONE,
+                iso_currency_code: None,
+            },
+            merchant_name: None,
+            description_or_merchant_name: None,
+            original_description: None,
+            transaction_type: None,
+            location: None,
+            check_number: None,
+            associated_website: None,
+        });
+        transaction.already_exported = already_exported;
+        let result = account
+            .account
+            .as_mut()
+            .unwrap()
+            .add_or_verify_transaction(TransactionId(format!("{name}/1")), transaction);
+        assert!(matches!(result, AddOrVerifyResult::Added));
+        account
+    }
+
+    /// A connection with a savings account and a card, each with one transaction
+    fn connection_with_transactions(already_exported: bool) -> BankConnection {
+        BankConnection::new(
+            "Bank".to_string(),
+            AccessToken::new("old-token".to_string()),
+            HashMap::from([
+                (
+                    id("old-savings"),
+                    connected_account("Savings", "1", already_exported),
+                ),
+                (id("old-card"), connected_account("Card", "2", false)),
+            ]),
+        )
+    }
+
+    fn num_transactions(connection: &BankConnection, account_id: &str) -> usize {
+        let account = connection.account(&id(account_id)).unwrap();
+        account.account.as_ref().unwrap().transactions.len()
+    }
+
+    #[test]
+    fn relink_keeps_known_accounts_and_returns_unknown_ones() {
+        let mut connection = connection_with_transactions(false);
+
+        let unknown_accounts = connection.relink(
+            AccessToken::new("new-token".to_string()),
+            vec![
+                (id("new-checking"), account_with_mask("Checking", "3")),
+                (id("new-savings"), account_with_mask("Renamed Savings", "1")),
+            ],
+        );
+
+        assert_eq!("Bank", connection.name());
+        assert_eq!("new-token", connection.access_token().get());
+        assert_eq!(
+            vec![(id("new-checking"), account_with_mask("Checking", "3"))],
+            unknown_accounts
+        );
+        assert_eq!(2, connection.accounts().count());
+        // Savings has the new ID, keeps its Beancount name, and its transactions are downloaded again
+        assert_eq!(
+            Some(&Account::new_connected(
+                account_with_mask("Renamed Savings", "1"),
+                beancount_name("Savings")
+            )),
+            connection.account(&id("new-savings"))
+        );
+        assert_eq!(0, num_transactions(&connection, "new-savings"));
+        // The card isn't shared anymore and keeps its transactions
+        assert_eq!(1, num_transactions(&connection, "old-card"));
+    }
+
+    #[test]
+    fn relink_does_not_guess_if_two_accounts_match() {
+        let mut connection = connection_with_transactions(false);
+        connection
+            .add_account(
+                id("old-savings-2"),
+                connected_account("Savings2", "1", false),
+            )
+            .unwrap();
+        let shared = vec![(id("new-savings"), account_with_mask("Savings", "1"))];
+
+        let unknown_accounts =
+            connection.relink(AccessToken::new("new-token".to_string()), shared.clone());
+
+        assert_eq!(shared, unknown_accounts);
+        assert_eq!(3, connection.accounts().count());
+    }
+
+    #[test]
+    fn add_or_replace_account_replaces_the_account_with_the_same_beancount_name() {
+        let mut connection = connection_with_transactions(false);
+        let savings =
+            Account::new_connected(account_with_mask("Savings", "9"), beancount_name("Savings"));
+
+        connection.add_or_replace_account(id("new-savings"), savings.clone());
+
+        assert_eq!(2, connection.accounts().count());
+        assert_eq!(None, connection.account(&id("old-savings")));
+        assert_eq!(Some(&savings), connection.account(&id("new-savings")));
+        assert_eq!(1, num_transactions(&connection, "old-card"));
+    }
+
+    #[test]
+    fn has_exported_transactions() {
+        assert!(!connection_with_savings().has_exported_transactions());
+        assert!(!connection_with_transactions(false).has_exported_transactions());
+        assert!(connection_with_transactions(true).has_exported_transactions());
+    }
 
     fn account_info(name: &str) -> PlaidAccountInfo {
         PlaidAccountInfo {

@@ -76,6 +76,14 @@ impl Transactions {
     pub fn is_empty(&self) -> bool {
         self.transactions.is_empty()
     }
+
+    pub fn len(&self) -> usize {
+        self.transactions.len()
+    }
+
+    pub fn has_exported(&self) -> bool {
+        self.transactions.values().any(|t| t.already_exported)
+    }
 }
 
 fn sorted_by_date<'a, 'b>(

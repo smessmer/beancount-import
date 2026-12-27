@@ -11,8 +11,7 @@ impl AccountId {
     }
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PlaidAccountInfo {
     pub name: String,
     pub official_name: Option<String>,
@@ -22,8 +21,7 @@ pub struct PlaidAccountInfo {
     pub subtype: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
-#[cfg_attr(test, derive(PartialEq, Eq))]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct BeancountAccountInfo {
     pub ty: AccountType,
     pub name_parts: Vec<String>,
@@ -69,6 +67,16 @@ impl Account {
         Self {
             plaid_account_info,
             account: None,
+        }
+    }
+
+    /// The same account, but without its transactions
+    pub fn without_transactions(self, plaid_account_info: PlaidAccountInfo) -> Self {
+        match self.account {
+            Some(account) => {
+                Self::new_connected(plaid_account_info, account.beancount_account_info)
+            }
+            None => Self::new_unconnected(plaid_account_info),
         }
     }
 

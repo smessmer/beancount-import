@@ -45,6 +45,23 @@ pub enum Command {
         add_accounts: bool,
     },
 
+    /// Replace the bank sign-in of an existing connection with a completely new
+    /// one, for example if the bank doesn't share an account even though it was
+    /// selected with `renew-connection --add-accounts`. The connection keeps its
+    /// name and its accounts. The transactions of all accounts that the new
+    /// sign-in shares are downloaded again with the next `sync`.
+    RelinkConnection {
+        #[clap(short, long)]
+        connection_name: String,
+    },
+
+    /// Show which accounts a connection currently shares, and ask whether to add
+    /// those that aren't in the database yet. This needs no sign-in at the bank.
+    AddAccounts {
+        #[clap(short, long)]
+        connection_name: String,
+    },
+
     /// Download transactions from plaid and put them in the local database
     Sync,
 

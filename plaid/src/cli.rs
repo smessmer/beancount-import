@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
 use chacha20poly1305::{KeySizeUser as _, XChaCha20Poly1305};
 use console::{pad_str, style, Alignment, StyledObject};
@@ -44,6 +44,10 @@ pub async fn main(args: Args) -> Result<()> {
             cli.main_renew_connection(&connection_name, add_accounts)
                 .await?
         }
+        Command::RelinkConnection { connection_name } => {
+            cli.main_relink_connection(&connection_name).await?
+        }
+        Command::AddAccounts { connection_name } => cli.main_add_accounts(&connection_name).await?,
         Command::Sync => cli.main_sync().await?,
         Command::ListTransactions => cli.main_list_transactions().await?,
         Command::ExportAll { account } => {
@@ -151,33 +155,82 @@ impl Cli {
         connection_name: &str,
         add_accounts: bool,
     ) -> Result<()> {
-        let connection = self
-            .db
-            .database_mut()
-            .bank_connections
-            .iter_mut()
-            .find(|c| c.name() == connection_name)
-            .ok_or_else(|| anyhow!("No connection found with name {connection_name}"))?;
+        let connection = find_connection_mut(&mut self.db, connection_name)?;
         plaid_api::renew_account(&self.plaid_api, connection.access_token(), add_accounts)
             .await
             .with_context(|| format!("Failed to renew connection {connection_name}"))?;
 
         // The bank may have let the user share more accounts while signing in, even without `add_accounts`.
         // `sync` fails on accounts that aren't in the database, so add them now.
-        let accounts = plaid_api::get_accounts(&self.plaid_api, connection.access_token())
+        add_new_accounts(&self.plaid_api, connection).await?;
+
+        println!();
+        println!("{}", style_header("Renewed connection:"));
+        print_connection(&BulletPointPrinter::new_stdout(), &*connection);
+        Ok(())
+    }
+
+    pub async fn main_relink_connection(&mut self, connection_name: &str) -> Result<()> {
+        let connection = find_connection_mut(&mut self.db, connection_name)?;
+        // The new sign-in has new transaction IDs, so `export-new` would export everything again.
+        ensure!(
+            !connection.has_exported_transactions(),
+            "Transactions of connection {connection_name} were already exported, and relinking would lose track of them. Nothing was changed."
+        );
+
+        let access_token = plaid_api::link_new_account(&self.plaid_api)
             .await
-            .context("Failed to get the accounts of the renewed connection")?
+            .with_context(|| format!("Failed to relink connection {connection_name}"))?;
+        let accounts = plaid_api::get_accounts(&self.plaid_api, &access_token)
+            .await
+            .context("Failed to get the accounts of the new sign-in")?
             .collect::<Result<Vec<_>>>()?;
-        let new_accounts = connection.filter_unknown_accounts(accounts);
+
+        println!();
+        println!(
+            "{}",
+            style_header("Accounts shared by the bank with the new sign-in:")
+        );
+        for (_, account_info) in &accounts {
+            println!("• {}", describe_account_info(account_info));
+        }
+        println!();
+        println!("{}", style_header("Transactions stored so far:"));
+        for (_, account) in connection.accounts() {
+            if let Some(connected) = &account.account {
+                println!(
+                    "• {}: {}",
+                    describe_account_info(&account.plaid_account_info),
+                    connected.transactions.len()
+                );
+            }
+        }
+        println!();
+        println!("The connection keeps its name and its accounts. The transactions of the accounts that the new sign-in shares will be downloaded again with the next `sync`.");
+        if !terminal::prompt_yes_no("Use the new sign-in for this connection")? {
+            bail!("Kept the old sign-in. Nothing was changed.");
+        }
+
+        let new_accounts = connection.relink(access_token, accounts);
         println!();
         println!("Found {} new accounts", new_accounts.len());
         for (index, (id, account)) in new_accounts.into_iter().enumerate() {
             let (id, account) = prompt_add_account(index, id, account)?;
-            connection.add_account(id, account)?;
+            connection.add_or_replace_account(id, account);
         }
 
         println!();
-        println!("{}", style_header("Renewed connection:"));
+        println!("{}", style_header("Relinked connection:"));
+        print_connection(&BulletPointPrinter::new_stdout(), &*connection);
+        Ok(())
+    }
+
+    pub async fn main_add_accounts(&mut self, connection_name: &str) -> Result<()> {
+        let connection = find_connection_mut(&mut self.db, connection_name)?;
+        add_new_accounts(&self.plaid_api, connection).await?;
+
+        println!();
+        println!("{}", style_header("Connection in the database:"));
         print_connection(&BulletPointPrinter::new_stdout(), &*connection);
         Ok(())
     }
@@ -524,6 +577,70 @@ impl SyncConnectionResult {
 struct SyncAccountResult {
     num_added: u64,
     num_verified: u64,
+}
+
+fn find_connection_mut<'a>(
+    db: &'a mut DatabaseFile,
+    connection_name: &str,
+) -> Result<&'a mut BankConnection> {
+    db.database_mut()
+        .bank_connections
+        .iter_mut()
+        .find(|c| c.name() == connection_name)
+        .ok_or_else(|| anyhow!("No connection found with name {connection_name}"))
+}
+
+/// Show the accounts that Plaid returns for this connection and ask whether to add those that
+/// aren't in the database yet.
+async fn add_new_accounts(
+    plaid_api: &plaid_api::Plaid,
+    connection: &mut BankConnection,
+) -> Result<()> {
+    let accounts = plaid_api::get_accounts(plaid_api, connection.access_token())
+        .await
+        .context("Failed to get the accounts of the connection")?
+        .collect::<Result<Vec<_>>>()?;
+
+    println!();
+    println!("{}", style_header("Accounts shared by the bank:"));
+    for (id, account_info) in &accounts {
+        println!(
+            "• {}",
+            describe_shared_account(account_info, connection.account(id))
+        );
+    }
+
+    let new_accounts = connection.filter_unknown_accounts(accounts);
+    println!();
+    println!("Found {} new accounts", new_accounts.len());
+    for (index, (id, account)) in new_accounts.into_iter().enumerate() {
+        let (id, account) = prompt_add_account(index, id, account)?;
+        connection.add_account(id, account)?;
+    }
+    Ok(())
+}
+
+/// Describe an account as Plaid returns it now, next to what the database has for the same account ID.
+fn describe_shared_account(shared: &PlaidAccountInfo, in_database: Option<&Account>) -> String {
+    let status = match in_database {
+        None => "new".to_string(),
+        Some(account) if account.plaid_account_info == *shared => "in the database".to_string(),
+        Some(account) => format!(
+            "in the database as: {}",
+            describe_account_info(&account.plaid_account_info)
+        ),
+    };
+    format!("{}: {status}", describe_account_info(shared))
+}
+
+fn describe_account_info(info: &PlaidAccountInfo) -> String {
+    format!(
+        "{} ***{} ({} / {})",
+        info.name,
+        info.mask.as_deref().unwrap_or("?"),
+        info.type_,
+        info.subtype.as_deref().unwrap_or("?")
+    )
 }
 
 fn prompt_add_account(
@@ -1047,6 +1164,60 @@ mod tests {
             parse(&["renew-connection", "--connection-name", "my-bank", "--add-accounts"]),
             Command::RenewConnection { add_accounts: true, connection_name } if connection_name == "my-bank"
         ));
+    }
+
+    #[test]
+    fn describe_shared_account_compares_with_the_database() {
+        let account_info = |name: &str, mask: &str| PlaidAccountInfo {
+            mask: Some(mask.to_string()),
+            subtype: Some("subtype".to_string()),
+            ..plaid_account_info(name)
+        };
+        let checking = account_info("Checking", "1");
+        let card = Account::new_unconnected(account_info("Card", "2"));
+
+        assert_eq!(
+            "Checking ***1 (account-type / subtype): new",
+            describe_shared_account(&checking, None)
+        );
+        assert_eq!(
+            "Checking ***1 (account-type / subtype): in the database",
+            describe_shared_account(&checking, Some(&Account::new_unconnected(checking.clone())))
+        );
+        assert_eq!(
+            "Checking ***1 (account-type / subtype): in the database as: Card ***2 (account-type / subtype)",
+            describe_shared_account(&checking, Some(&card))
+        );
+    }
+
+    #[tokio::test]
+    async fn add_accounts_with_unknown_name() {
+        let error = cli(vec![]).main_add_accounts("my-bank").await.unwrap_err();
+
+        assert_eq!("No connection found with name my-bank", error.to_string());
+    }
+
+    #[tokio::test]
+    async fn relink_connection_with_unknown_name() {
+        let error = cli(vec![])
+            .main_relink_connection("my-bank")
+            .await
+            .unwrap_err();
+
+        assert_eq!("No connection found with name my-bank", error.to_string());
+    }
+
+    #[tokio::test]
+    async fn relink_connection_refuses_if_transactions_were_exported() {
+        let mut cli = cli_with_three_accounts();
+
+        let error = cli.main_relink_connection("bank").await.unwrap_err();
+
+        assert!(error.to_string().contains("already exported"), "{error}");
+        assert_eq!(
+            "token-1",
+            cli.db.database().bank_connections[0].access_token().get()
+        );
     }
 
     #[tokio::test]
