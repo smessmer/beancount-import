@@ -18,7 +18,7 @@ impl Config {
         Ok(())
     }
 
-    pub fn lookup_beancount_account_name(&self, name: &str) -> Result<beancount_core::Account> {
+    pub fn lookup_beancount_account_name(&self, name: &str) -> Result<beancount_core::Account<'_>> {
         self.beancount_account_names
             .get(name)
             .with_context(|| anyhow!("Account not found: {}", name))?
@@ -30,7 +30,7 @@ impl Config {
 pub struct AccountConfig(String);
 
 impl AccountConfig {
-    pub fn beancount_name(&self) -> Result<beancount_core::Account> {
+    pub fn beancount_name(&self) -> Result<beancount_core::Account<'_>> {
         // TODO Deduplicate with parse_beancount_account_name function in //plaid/src/db/account.rs
         let mut parts = self.0.split(':');
         let ty = parts

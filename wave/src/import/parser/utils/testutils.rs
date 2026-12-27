@@ -39,7 +39,7 @@ pub fn test_parser<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chumsky::{error::Simple, Parser};
+    use chumsky::error::Simple;
 
     #[test]
     fn success_without_rest() {

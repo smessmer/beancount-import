@@ -258,7 +258,7 @@ fn posting_to_beancount<'a>(
 fn group_by_account(
     transactions: impl Iterator<Item = Transaction>,
     config: &Config,
-) -> Result<HashMap<beancount_core::Account, Vec<Transaction>>> {
+) -> Result<HashMap<beancount_core::Account<'_>, Vec<Transaction>>> {
     let mut result = HashMap::new();
 
     for transaction in transactions {
