@@ -32,9 +32,17 @@ pub enum Command {
 
     /// Sign in at the bank again for an existing connection, for example after
     /// the sign-in expired. This keeps the connection and its transactions.
+    /// If the bank shares accounts that aren't in the database yet, it asks
+    /// whether to add them.
     RenewConnection {
         #[clap(short, long)]
         connection_name: String,
+
+        /// Let me choose which accounts to share while signing in, to add more
+        /// accounts to the connection. Keep the existing accounts selected,
+        /// deselected accounts are not shared anymore.
+        #[clap(short, long)]
+        add_accounts: bool,
     },
 
     /// Download transactions from plaid and put them in the local database

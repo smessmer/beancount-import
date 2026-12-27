@@ -1,6 +1,6 @@
 use anyhow::Result;
 use plaid::{
-    model::{LinkTokenCreateRequestUser, LinkTokenTransactions},
+    model::{LinkTokenCreateRequestUpdate, LinkTokenCreateRequestUser, LinkTokenTransactions},
     request::{LinkTokenCreateRequest, LinkTokenCreateRequired},
     FluentRequest,
 };
@@ -37,9 +37,14 @@ pub async fn link_new_account(client: &Plaid) -> Result<AccessToken> {
 /// Renew the bank sign-in of an already linked account. This will launch an in-browser flow with Plaid's UI,
 /// using Plaid Link's update mode, see https://plaid.com/docs/link/update-mode/
 /// The existing access token stays valid and doesn't change.
-pub async fn renew_account(client: &Plaid, access_token: &AccessToken) -> Result<()> {
+/// With `add_accounts`, the user can select additional accounts to share.
+pub async fn renew_account(
+    client: &Plaid,
+    access_token: &AccessToken,
+    add_accounts: bool,
+) -> Result<()> {
     log::info!("Requesting link token...");
-    let response = renew_link_token_request(client, access_token).await?;
+    let response = renew_link_token_request(client, access_token, add_accounts).await?;
     let link_token = LinkToken(response.link_token);
     log::info!("Requesting link token...done");
 
@@ -64,8 +69,17 @@ pub async fn link_token_create(client: &Plaid) -> Result<LinkToken> {
 fn renew_link_token_request<'a>(
     client: &'a Plaid,
     access_token: &AccessToken,
+    add_accounts: bool,
 ) -> FluentRequest<'a, LinkTokenCreateRequest> {
-    link_token_request(client).access_token(access_token.get())
+    let request = link_token_request(client).access_token(access_token.get());
+    if add_accounts {
+        // Without this, accounts that the user newly selects may not be added to the connection.
+        request.update(LinkTokenCreateRequestUpdate {
+            account_selection_enabled: Some(true),
+        })
+    } else {
+        request
+    }
 }
 
 fn link_token_request(client: &Plaid) -> FluentRequest<'_, LinkTokenCreateRequest> {
@@ -93,19 +107,34 @@ mod tests {
     use super::*;
     use plaid::PlaidAuth;
 
-    #[test]
-    fn renew_request_uses_update_mode() {
+    fn renew_request(add_accounts: bool) -> LinkTokenCreateRequest {
         let client = Plaid::new(PlaidAuth::ClientId {
             client_id: "client-id".to_string(),
             secret: "secret".to_string(),
             plaid_version: "version".to_string(),
         });
         let access_token = AccessToken::new("my-access-token".to_string());
+        renew_link_token_request(&client, &access_token, add_accounts).params
+    }
 
-        let request = renew_link_token_request(&client, &access_token).params;
+    #[test]
+    fn renew_request_uses_update_mode() {
+        let request = renew_request(false);
 
         assert_eq!(Some("my-access-token"), request.access_token.as_deref());
         assert!(request.products.is_none());
         assert!(request.transactions.is_none());
+        assert!(request.update.is_none());
+    }
+
+    #[test]
+    fn renew_request_with_add_accounts_enables_account_selection() {
+        let request = renew_request(true);
+
+        assert_eq!(Some("my-access-token"), request.access_token.as_deref());
+        assert_eq!(
+            Some(true),
+            request.update.unwrap().account_selection_enabled
+        );
     }
 }

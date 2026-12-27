@@ -37,8 +37,12 @@ pub async fn main(args: Args) -> Result<()> {
         Command::RemoveConnection { connection_name } => {
             cli.main_remove_connection(&connection_name).await?
         }
-        Command::RenewConnection { connection_name } => {
-            cli.main_renew_connection(&connection_name).await?
+        Command::RenewConnection {
+            connection_name,
+            add_accounts,
+        } => {
+            cli.main_renew_connection(&connection_name, add_accounts)
+                .await?
         }
         Command::Sync => cli.main_sync().await?,
         Command::ListTransactions => cli.main_list_transactions().await?,
@@ -142,20 +146,39 @@ impl Cli {
         Ok(())
     }
 
-    pub async fn main_renew_connection(&self, connection_name: &str) -> Result<()> {
+    pub async fn main_renew_connection(
+        &mut self,
+        connection_name: &str,
+        add_accounts: bool,
+    ) -> Result<()> {
         let connection = self
             .db
-            .database()
+            .database_mut()
             .bank_connections
-            .iter()
+            .iter_mut()
             .find(|c| c.name() == connection_name)
             .ok_or_else(|| anyhow!("No connection found with name {connection_name}"))?;
-        plaid_api::renew_account(&self.plaid_api, connection.access_token())
+        plaid_api::renew_account(&self.plaid_api, connection.access_token(), add_accounts)
             .await
             .with_context(|| format!("Failed to renew connection {connection_name}"))?;
+
+        // The bank may have let the user share more accounts while signing in, even without `add_accounts`.
+        // `sync` fails on accounts that aren't in the database, so add them now.
+        let accounts = plaid_api::get_accounts(&self.plaid_api, connection.access_token())
+            .await
+            .context("Failed to get the accounts of the renewed connection")?
+            .collect::<Result<Vec<_>>>()?;
+        let new_accounts = connection.filter_unknown_accounts(accounts);
+        println!();
+        println!("Found {} new accounts", new_accounts.len());
+        for (index, (id, account)) in new_accounts.into_iter().enumerate() {
+            let (id, account) = prompt_add_account(index, id, account)?;
+            connection.add_account(id, account)?;
+        }
+
         println!();
         println!("{}", style_header("Renewed connection:"));
-        print_connection(&BulletPointPrinter::new_stdout(), connection);
+        print_connection(&BulletPointPrinter::new_stdout(), &*connection);
         Ok(())
     }
 
@@ -984,18 +1007,18 @@ mod tests {
         assert_eq!(not_marked_before, ids_not_marked_as_exported(&cli));
     }
 
+    fn parse(args: &[&str]) -> Command {
+        Args::try_parse_from(
+            ["beancount-import-plaid", "--db-path=test.db"]
+                .iter()
+                .chain(args),
+        )
+        .unwrap()
+        .command
+    }
+
     #[test]
     fn parse_account_option() {
-        fn parse(args: &[&str]) -> Command {
-            Args::try_parse_from(
-                ["beancount-import-plaid", "--db-path=test.db"]
-                    .iter()
-                    .chain(args),
-            )
-            .unwrap()
-            .command
-        }
-
         assert!(matches!(
             parse(&["export-all"]),
             Command::ExportAll { account: None }
@@ -1014,11 +1037,26 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn parse_add_accounts_option() {
+        assert!(matches!(
+            parse(&["renew-connection", "--connection-name", "my-bank"]),
+            Command::RenewConnection { add_accounts: false, connection_name } if connection_name == "my-bank"
+        ));
+        assert!(matches!(
+            parse(&["renew-connection", "--connection-name", "my-bank", "--add-accounts"]),
+            Command::RenewConnection { add_accounts: true, connection_name } if connection_name == "my-bank"
+        ));
+    }
+
     #[tokio::test]
     async fn renew_connection_with_unknown_name() {
-        let cli = cli(vec![]);
+        let mut cli = cli(vec![]);
 
-        let error = cli.main_renew_connection("my-bank").await.unwrap_err();
+        let error = cli
+            .main_renew_connection("my-bank", false)
+            .await
+            .unwrap_err();
 
         assert_eq!("No connection found with name my-bank", error.to_string());
     }
