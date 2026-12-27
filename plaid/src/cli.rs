@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::args::{Args, Command};
 use crate::db::{
     Account, AccountId, AccountType, AddOrVerifyResult, Amount, BeancountAccountInfo, DatabaseFile,
-    DatabaseV2, PlaidAccountInfo, Transaction,
+    DatabaseV2, PlaidAccountInfo, Transaction, TransactionId,
 };
 use crate::export::print_exported_transactions;
 use crate::terminal::{self, prompt_select, BulletPointPrinter, LineWriter};
@@ -42,8 +42,12 @@ pub async fn main(args: Args) -> Result<()> {
         }
         Command::Sync => cli.main_sync().await?,
         Command::ListTransactions => cli.main_list_transactions().await?,
-        Command::ExportAll => cli.main_export_all_transactions().await?,
-        Command::ExportNew => cli.main_export_new_transactions().await?,
+        Command::ExportAll { account } => {
+            cli.main_export_all_transactions(account.as_deref()).await?
+        }
+        Command::ExportNew { account } => {
+            cli.main_export_new_transactions(account.as_deref()).await?
+        }
     }
     cli.save_db().await?;
     Ok(())
@@ -324,47 +328,95 @@ impl Cli {
         Ok(())
     }
 
-    pub async fn main_export_all_transactions(&mut self) -> Result<()> {
-        let all_transactions = self.db.database().bank_connections.iter().flat_map(|c| {
-            c.accounts().flat_map(|account| {
-                account.1.account.iter().flat_map(|account| {
-                    account.transactions.iter_all_sorted_by_date().map(
-                        move |(transaction_id, transaction)| {
-                            (&account.beancount_account_info, transaction_id, transaction)
-                        },
-                    )
-                })
-            })
-        });
-        print_exported_transactions(all_transactions)?;
-        Ok(())
+    /// If `account_name` is set, only the connected account with that Beancount name is exported.
+    pub async fn main_export_all_transactions(&self, account_name: Option<&str>) -> Result<()> {
+        print_exported_transactions(self.all_transactions(account_name)?.into_iter())
     }
 
-    pub async fn main_export_new_transactions(&mut self) -> Result<()> {
-        let new_transactions = self
+    /// If `account_name` is set, only the connected account with that Beancount name is exported,
+    /// and only its transactions are marked as exported.
+    pub async fn main_export_new_transactions(&mut self, account_name: Option<&str>) -> Result<()> {
+        print_exported_transactions(
+            self.mark_new_transactions_as_exported(account_name)?
+                .into_iter(),
+        )
+    }
+
+    fn all_transactions(&self, account_name: Option<&str>) -> Result<Vec<ExportedTransaction<'_>>> {
+        self.ensure_account_exists(account_name)?;
+        Ok(self
+            .db
+            .database()
+            .bank_connections
+            .iter()
+            .flat_map(|connection| connection.accounts())
+            .filter_map(|(_, account)| account.account.as_ref())
+            .filter(|account| is_selected(&account.beancount_account_info, account_name))
+            .flat_map(|account| {
+                account
+                    .transactions
+                    .iter_all_sorted_by_date()
+                    .map(|(id, transaction)| (&account.beancount_account_info, id, transaction))
+            })
+            .collect())
+    }
+
+    /// Returns the transactions that were new, i.e. the ones that are marked by this call.
+    fn mark_new_transactions_as_exported(
+        &mut self,
+        account_name: Option<&str>,
+    ) -> Result<Vec<ExportedTransaction<'_>>> {
+        self.ensure_account_exists(account_name)?;
+        Ok(self
             .db
             .database_mut()
             .bank_connections
             .iter_mut()
-            .flat_map(|c| {
-                c.accounts_mut().flat_map(|account| {
-                    account.1.account.iter_mut().flat_map(|account| {
-                        account.transactions.iter_new_sorted_by_date_mut().map(
-                            |(transaction_id, transaction)| {
-                                transaction.mark_as_exported();
-                                (
-                                    &account.beancount_account_info,
-                                    transaction_id,
-                                    &*transaction,
-                                )
-                            },
-                        )
+            .flat_map(|connection| connection.accounts_mut())
+            .filter_map(|(_, account)| account.account.as_mut())
+            .filter(|account| is_selected(&account.beancount_account_info, account_name))
+            .flat_map(|account| {
+                let account_info = &account.beancount_account_info;
+                account
+                    .transactions
+                    .iter_new_sorted_by_date_mut()
+                    .map(move |(id, transaction)| {
+                        transaction.mark_as_exported();
+                        (account_info, id, &*transaction)
                     })
-                })
-            });
-        print_exported_transactions(new_transactions)?;
+            })
+            .collect())
+    }
+
+    fn ensure_account_exists(&self, account_name: Option<&str>) -> Result<()> {
+        let Some(account_name) = account_name else {
+            return Ok(());
+        };
+        let mut existing_names: Vec<String> = self
+            .db
+            .database()
+            .bank_connections
+            .iter()
+            .flat_map(|connection| connection.accounts())
+            .filter_map(|(_, account)| account.account.as_ref())
+            .map(|account| account.beancount_account_info.beancount_name())
+            .collect();
+        if !existing_names.iter().any(|name| name == account_name) {
+            existing_names.sort();
+            bail!(
+                "No connected account found with name {account_name}. Connected accounts: {}",
+                existing_names.join(", "),
+            );
+        }
         Ok(())
     }
+}
+
+type ExportedTransaction<'a> = (&'a BeancountAccountInfo, &'a TransactionId, &'a Transaction);
+
+/// Without an `account_name`, every account is selected.
+fn is_selected(account: &BeancountAccountInfo, account_name: Option<&str>) -> bool {
+    account_name.map_or(true, |name| account.beancount_name() == name)
 }
 
 const BEANCOUNT_PLAID_KEY_ENV_VAR: &str = "BEANCOUNT_PLAID_KEY";
@@ -695,15 +747,276 @@ fn style_mask(mask: &str) -> StyledObject<String> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::NaiveDate;
+    use clap::Parser as _;
+
     use super::*;
+    use crate::db::{AccessToken, TransactionInfo};
+
+    const SAVINGS: &str = "Assets:Bank:Savings";
+    const CHECKING: &str = "Assets:Bank:Checking";
+    const CARD: &str = "Liabilities:CreditCard";
+
+    fn cli(bank_connections: Vec<BankConnection>) -> Cli {
+        let mut db = DatabaseV2::new(DbPlaidAuth::new("client-id".into(), "secret".into()));
+        db.bank_connections = bank_connections;
+        Cli::_new(DatabaseFile::new(
+            db,
+            PathBuf::from("/nonexistent/test.db"),
+            XChaCha20Poly1305Cipher::with_key(&XChaCha20Poly1305Cipher::new_key()),
+        ))
+    }
+
+    fn plaid_account_info(name: &str) -> PlaidAccountInfo {
+        PlaidAccountInfo {
+            name: name.to_string(),
+            official_name: None,
+            mask: None,
+            type_: "account-type".to_string(),
+            subtype: None,
+        }
+    }
+
+    fn transaction(day: u32, already_exported: bool) -> Transaction {
+        let mut transaction = Transaction::new(TransactionInfo {
+            posted_date: NaiveDate::from_ymd_opt(2026, 12, day).unwrap(),
+            authorized_date: None,
+            category: None,
+            amount: Amount {
+                amount: Decimal::ONE,
+                iso_currency_code: Some("USD".to_string()),
+            },
+            merchant_name: None,
+            description_or_merchant_name: None,
+            original_description: None,
+            transaction_type: None,
+            location: None,
+            check_number: None,
+            associated_website: None,
+        });
+        transaction.already_exported = already_exported;
+        transaction
+    }
+
+    /// An account with one transaction that was already exported and two new ones.
+    /// The IDs of the transactions are `{beancount_name}/old`, `/new1` and `/new2`.
+    fn connected_account(beancount_name: &str) -> (AccountId, Account) {
+        let mut account = Account::new_connected(
+            plaid_account_info(beancount_name),
+            parse_beancount_account_name(beancount_name).unwrap(),
+        );
+        for (id, transaction) in [
+            ("new2", transaction(3, false)),
+            ("old", transaction(1, true)),
+            ("new1", transaction(2, false)),
+        ] {
+            let result = account.account.as_mut().unwrap().add_or_verify_transaction(
+                TransactionId(format!("{beancount_name}/{id}")),
+                transaction,
+            );
+            assert!(matches!(result, AddOrVerifyResult::Added));
+        }
+        (AccountId::new(beancount_name.to_string()), account)
+    }
+
+    /// Savings and checking share a connection, the card is in a second one. There is also an
+    /// account that is not connected.
+    fn cli_with_three_accounts() -> Cli {
+        cli(vec![
+            BankConnection::new(
+                "bank".to_string(),
+                AccessToken::new("token-1".to_string()),
+                HashMap::from([
+                    connected_account(SAVINGS),
+                    connected_account(CHECKING),
+                    (
+                        AccountId::new("unconnected".to_string()),
+                        Account::new_unconnected(plaid_account_info("Unconnected")),
+                    ),
+                ]),
+            ),
+            BankConnection::new(
+                "card".to_string(),
+                AccessToken::new("token-2".to_string()),
+                HashMap::from([connected_account(CARD)]),
+            ),
+        ])
+    }
+
+    /// Only sorts by account, so that tests notice a wrong order inside of an account. The order
+    /// of the accounts themselves is random because they're stored in a [HashMap].
+    fn ids(mut transactions: Vec<ExportedTransaction<'_>>) -> Vec<String> {
+        transactions.sort_by_key(|(account, _, _)| account.beancount_name());
+        transactions
+            .into_iter()
+            .map(|(_, id, _)| id.0.clone())
+            .collect()
+    }
+
+    fn ids_not_marked_as_exported(cli: &Cli) -> Vec<String> {
+        let mut transactions = cli.all_transactions(None).unwrap();
+        transactions.retain(|(_, _, transaction)| !transaction.already_exported);
+        ids(transactions)
+    }
+
+    #[test]
+    fn export_all_without_account_exports_every_account() {
+        let cli = cli_with_three_accounts();
+
+        assert_eq!(
+            vec![
+                "Assets:Bank:Checking/old",
+                "Assets:Bank:Checking/new1",
+                "Assets:Bank:Checking/new2",
+                "Assets:Bank:Savings/old",
+                "Assets:Bank:Savings/new1",
+                "Assets:Bank:Savings/new2",
+                "Liabilities:CreditCard/old",
+                "Liabilities:CreditCard/new1",
+                "Liabilities:CreditCard/new2",
+            ],
+            ids(cli.all_transactions(None).unwrap()),
+        );
+    }
+
+    #[test]
+    fn export_all_with_account_exports_only_that_account() {
+        let cli = cli_with_three_accounts();
+
+        assert_eq!(
+            vec![
+                "Assets:Bank:Savings/old",
+                "Assets:Bank:Savings/new1",
+                "Assets:Bank:Savings/new2",
+            ],
+            ids(cli.all_transactions(Some(SAVINGS)).unwrap()),
+        );
+    }
+
+    #[test]
+    fn export_new_without_account_exports_and_marks_every_account() {
+        let mut cli = cli_with_three_accounts();
+
+        assert_eq!(
+            vec![
+                "Assets:Bank:Checking/new1",
+                "Assets:Bank:Checking/new2",
+                "Assets:Bank:Savings/new1",
+                "Assets:Bank:Savings/new2",
+                "Liabilities:CreditCard/new1",
+                "Liabilities:CreditCard/new2",
+            ],
+            ids(cli.mark_new_transactions_as_exported(None).unwrap()),
+        );
+        assert!(ids_not_marked_as_exported(&cli).is_empty());
+    }
+
+    #[test]
+    fn export_new_with_account_exports_and_marks_only_that_account() {
+        let mut cli = cli_with_three_accounts();
+
+        assert_eq!(
+            vec!["Assets:Bank:Savings/new1", "Assets:Bank:Savings/new2"],
+            ids(cli
+                .mark_new_transactions_as_exported(Some(SAVINGS))
+                .unwrap()),
+        );
+        assert_eq!(
+            vec![
+                // Same connection
+                "Assets:Bank:Checking/new1",
+                "Assets:Bank:Checking/new2",
+                // Other connection
+                "Liabilities:CreditCard/new1",
+                "Liabilities:CreditCard/new2",
+            ],
+            ids_not_marked_as_exported(&cli),
+        );
+    }
+
+    #[test]
+    fn export_new_one_account_after_the_other() {
+        let mut cli = cli_with_three_accounts();
+
+        cli.mark_new_transactions_as_exported(Some(SAVINGS))
+            .unwrap();
+
+        // Exporting the same account again finds nothing new
+        assert!(cli
+            .mark_new_transactions_as_exported(Some(SAVINGS))
+            .unwrap()
+            .is_empty());
+        // The other accounts are still exported completely
+        assert_eq!(
+            vec![
+                "Assets:Bank:Checking/new1",
+                "Assets:Bank:Checking/new2",
+                "Liabilities:CreditCard/new1",
+                "Liabilities:CreditCard/new2",
+            ],
+            ids(cli.mark_new_transactions_as_exported(None).unwrap()),
+        );
+    }
+
+    #[tokio::test]
+    async fn export_with_unknown_account_fails_and_marks_nothing() {
+        let mut cli = cli_with_three_accounts();
+        let not_marked_before = ids_not_marked_as_exported(&cli);
+
+        // Only the full name matches, not a part of it
+        for name in ["Assets:Bank", "Savings", "Unconnected", ""] {
+            let expected = format!(
+                "No connected account found with name {name}. Connected accounts: \
+                 Assets:Bank:Checking, Assets:Bank:Savings, Liabilities:CreditCard",
+            );
+            let error = cli
+                .main_export_all_transactions(Some(name))
+                .await
+                .unwrap_err();
+            assert_eq!(expected, error.to_string());
+            let error = cli
+                .main_export_new_transactions(Some(name))
+                .await
+                .unwrap_err();
+            assert_eq!(expected, error.to_string());
+        }
+
+        assert_eq!(not_marked_before, ids_not_marked_as_exported(&cli));
+    }
+
+    #[test]
+    fn parse_account_option() {
+        fn parse(args: &[&str]) -> Command {
+            Args::try_parse_from(
+                ["beancount-import-plaid", "--db-path=test.db"]
+                    .iter()
+                    .chain(args),
+            )
+            .unwrap()
+            .command
+        }
+
+        assert!(matches!(
+            parse(&["export-all"]),
+            Command::ExportAll { account: None }
+        ));
+        assert!(matches!(
+            parse(&["export-new"]),
+            Command::ExportNew { account: None }
+        ));
+        assert!(matches!(
+            parse(&["export-all", "--account", SAVINGS]),
+            Command::ExportAll { account: Some(account) } if account == SAVINGS
+        ));
+        assert!(matches!(
+            parse(&["export-new", "--account", SAVINGS]),
+            Command::ExportNew { account: Some(account) } if account == SAVINGS
+        ));
+    }
 
     #[tokio::test]
     async fn renew_connection_with_unknown_name() {
-        let cli = Cli::_new(DatabaseFile::new(
-            DatabaseV2::new(DbPlaidAuth::new("client-id".into(), "secret".into())),
-            PathBuf::from("/nonexistent/test.db"),
-            XChaCha20Poly1305Cipher::with_key(&XChaCha20Poly1305Cipher::new_key()),
-        ));
+        let cli = cli(vec![]);
 
         let error = cli.main_renew_connection("my-bank").await.unwrap_err();
 

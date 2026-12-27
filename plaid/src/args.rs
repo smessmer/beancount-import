@@ -44,12 +44,23 @@ pub enum Command {
     ListTransactions,
 
     /// Export all transactions from the database to a Beancount file
-    ExportAll,
+    ExportAll {
+        /// Only export this connected account. This is its Beancount account name
+        /// as shown by `list-connections`, for example `Assets:Bank:Savings`.
+        #[clap(short, long)]
+        account: Option<String>,
+    },
 
     /// Export new transactions from the database to a Beancount file,
     /// and mark those transactions as exported so future calls to this
     /// command will not include them.
-    ExportNew,
+    ExportNew {
+        /// Only export this connected account, and only mark its transactions as
+        /// exported. This is its Beancount account name as shown by
+        /// `list-connections`, for example `Assets:Bank:Savings`.
+        #[clap(short, long)]
+        account: Option<String>,
+    },
 }
 
 pub fn parse() -> Args {
